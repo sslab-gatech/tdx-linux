@@ -8272,6 +8272,21 @@ static void vmx_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
 		vmcs_set_secondary_exec_control(vmx,
 						vmx_secondary_exec_control(vmx));
 
+	/*
+	 * In the OpenTDX no-SGX profile, virtual ENCLS exiting is inert:
+	 * ENCLS raises #UD before it can become an ENCLS VM exit.  Keep the
+	 * virtual control available to L1, but never pass an unsupported bit
+	 * to the hardware VMCS02.  If L1 exposes SGX, require real hardware.
+	 */
+	if (nested && open_tdx && !cpu_has_vmx_encls_vmexit()) {
+		if (!guest_cpuid_has(vcpu, X86_FEATURE_SGX))
+			vmx->nested.msrs.secondary_ctls_high |=
+				SECONDARY_EXEC_ENCLS_EXITING;
+		else
+			vmx->nested.msrs.secondary_ctls_high &=
+				~SECONDARY_EXEC_ENCLS_EXITING;
+	}
+
 	if (guest_can_use(vcpu, X86_FEATURE_VMX))
 		vmx->msr_ia32_feature_control_valid_bits |=
 			FEAT_CTL_VMX_ENABLED_INSIDE_SMX |

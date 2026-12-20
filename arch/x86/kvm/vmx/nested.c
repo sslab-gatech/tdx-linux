@@ -1467,12 +1467,23 @@ int vmx_set_vmx_msr(struct kvm_vcpu *vcpu, u32 msr_index, u64 data)
 		 * DEFAULT SETTINGS".
 		 */
 		return -EINVAL;
-	case MSR_IA32_VMX_TRUE_PINBASED_CTLS:
 	case MSR_IA32_VMX_TRUE_PROCBASED_CTLS:
+		if (open_tdx)
+			data |= (u64)CPU_BASED_ACTIVATE_TERTIARY_CONTROLS << 32;
+		return vmx_restore_control_msr(vmx, msr_index, data);
+	case MSR_IA32_VMX_TRUE_PINBASED_CTLS:
 	case MSR_IA32_VMX_TRUE_EXIT_CTLS:
 	case MSR_IA32_VMX_TRUE_ENTRY_CTLS:
-	case MSR_IA32_VMX_PROCBASED_CTLS2:
 		return vmx_restore_control_msr(vmx, msr_index, data);
+	case MSR_IA32_VMX_PROCBASED_CTLS2: {
+		int ret = vmx_restore_control_msr(vmx, msr_index, data);
+
+		if (!ret && open_tdx && !cpu_has_vmx_encls_vmexit() &&
+		    !guest_cpuid_has(vcpu, X86_FEATURE_SGX))
+			vmx->nested.msrs.secondary_ctls_high |=
+				SECONDARY_EXEC_ENCLS_EXITING;
+		return ret;
+	}
 	case MSR_IA32_VMX_MISC:
 		return vmx_restore_vmx_misc(vmx, data);
 	case MSR_IA32_VMX_CR0_FIXED0:
@@ -2385,6 +2396,10 @@ static void prepare_vmcs02_early(struct vcpu_vmx *vmx, struct loaded_vmcs *vmcs0
 	exec_control &= ~CPU_BASED_USE_MSR_BITMAPS;
 	exec_control |= exec_controls_get(vmx) & CPU_BASED_USE_MSR_BITMAPS;
 
+	/* An empty L1 tertiary field needs no unsupported hardware VMCS bit. */
+	if (open_tdx && !cpu_has_tertiary_exec_ctrls())
+		exec_control &= ~CPU_BASED_ACTIVATE_TERTIARY_CONTROLS;
+
 	exec_controls_set(vmx, exec_control);
 
 	/*
@@ -2429,8 +2444,13 @@ static void prepare_vmcs02_early(struct vcpu_vmx *vmx, struct loaded_vmcs *vmcs0
 		if (!nested_cpu_has2(vmcs12, SECONDARY_EXEC_UNRESTRICTED_GUEST))
 		    exec_control &= ~SECONDARY_EXEC_UNRESTRICTED_GUEST;
 
-		if (exec_control & SECONDARY_EXEC_ENCLS_EXITING)
-			vmx_write_encls_bitmap(&vmx->vcpu, vmcs12);
+		if (exec_control & SECONDARY_EXEC_ENCLS_EXITING) {
+			if (cpu_has_vmx_encls_vmexit())
+				vmx_write_encls_bitmap(&vmx->vcpu, vmcs12);
+			else
+				/* No SGX in L2: ENCLS already raises #UD. */
+				exec_control &= ~SECONDARY_EXEC_ENCLS_EXITING;
+		}
 
 		/* EPT_VIOLATION_VE is emulated only */
 		exec_control &= ~SECONDARY_EXEC_EPT_VIOLATION_VE;
@@ -2878,6 +2898,12 @@ static int nested_check_vm_execution_controls(struct kvm_vcpu *vcpu,
 	    CC(!vmx_control_verify(vmcs12->secondary_vm_exec_control,
 				   vmx->nested.msrs.secondary_ctls_low,
 				   vmx->nested.msrs.secondary_ctls_high)))
+		return -EINVAL;
+
+	/* OpenTDX advertises only an empty tertiary control field. */
+	if (open_tdx &&
+	    nested_cpu_has(vmcs12, CPU_BASED_ACTIVATE_TERTIARY_CONTROLS) &&
+	    CC(vmcs12->tertiary_vm_exec_control))
 		return -EINVAL;
 
 	if (CC(vmcs12->cr3_target_count > nested_cpu_vmx_misc_cr3_count(vcpu)) ||
@@ -7016,6 +7042,9 @@ static void nested_vmx_setup_cpubased_ctls(struct vmcs_config *vmcs_conf,
 	msrs->procbased_ctls_high |=
 		CPU_BASED_ALWAYSON_WITHOUT_TRUE_MSR |
 		CPU_BASED_USE_MSR_BITMAPS;
+	if (open_tdx)
+		msrs->procbased_ctls_high |=
+			CPU_BASED_ACTIVATE_TERTIARY_CONTROLS;
 
 	/* We support free control of CR3 access interception. */
 	msrs->procbased_ctls_low &=
@@ -7101,7 +7130,7 @@ static void nested_vmx_setup_secondary_ctls(u32 ept_caps,
 		msrs->secondary_ctls_high |=
 			SECONDARY_EXEC_VIRTUALIZE_APIC_ACCESSES;
 
-	if (enable_sgx)
+	if (enable_sgx || open_tdx)
 		msrs->secondary_ctls_high |= SECONDARY_EXEC_ENCLS_EXITING;
 
 	if (open_tdx)
