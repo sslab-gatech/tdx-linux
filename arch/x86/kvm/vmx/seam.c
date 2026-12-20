@@ -437,7 +437,8 @@ static void load_host_state(struct kvm_vcpu *vcpu, u8 *vmcs)
     unsigned long rip, rsp;
     u32 instr_len; 
 
-    int has_cet = kvm_cpu_cap_has(X86_FEATURE_SHSTK) && kvm_cpu_cap_has(X86_FEATURE_IBT);
+    int has_cet = guest_cpuid_has(vcpu, X86_FEATURE_SHSTK) &&
+                  guest_cpuid_has(vcpu, X86_FEATURE_IBT);
 
     cr0 = vmcs_read(HOST_CR0);
     cr3 = vmcs_read(HOST_CR3);
@@ -726,10 +727,7 @@ int handle_seamcall(struct kvm_vcpu *vcpu)
         ~(X86_EFLAGS_CF | X86_EFLAGS_OF | X86_EFLAGS_PF | X86_EFLAGS_AF | X86_EFLAGS_ZF));
 
     if (vmx->nested.current_vmptr != INVALID_GPA)
-        printk(KERN_WARNING "%s: do not support current-VMCS on SEAMCALL\n", 
-               __func__);
-
-    // TODO: nested.current_vmptr should be released here
+        nested_release_vmcs12(vcpu);
     vmx->seam_mode = true;
     vmx->seam_vmptr = seam_cvp;
 
