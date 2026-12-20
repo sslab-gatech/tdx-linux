@@ -8722,11 +8722,18 @@ static void vmx_hardware_unsetup(void)
 	free_kvm_area();
 }
 
+static unsigned long vmx_vcpu_get_apicv_inhibit_reasons(struct kvm_vcpu *vcpu)
+{
+	/* SEAM's VMCS runs without APICv; keep KVM's expected state in sync. */
+	return to_vmx(vcpu)->seam_mode ? BIT(APICV_INHIBIT_REASON_NESTED) : 0;
+}
+
 #define VMX_REQUIRED_APICV_INHIBITS			\
 (							\
 	BIT(APICV_INHIBIT_REASON_DISABLE)|		\
 	BIT(APICV_INHIBIT_REASON_ABSENT) |		\
 	BIT(APICV_INHIBIT_REASON_HYPERV) |		\
+	BIT(APICV_INHIBIT_REASON_NESTED) |		\
 	BIT(APICV_INHIBIT_REASON_BLOCKIRQ) |		\
 	BIT(APICV_INHIBIT_REASON_PHYSICAL_ID_ALIASED) |	\
 	BIT(APICV_INHIBIT_REASON_APIC_ID_MODIFIED) |	\
@@ -9062,6 +9069,7 @@ static struct kvm_x86_ops vmx_x86_ops __initdata = {
 	.refresh_apicv_exec_ctrl = vmx_refresh_apicv_exec_ctrl,
 	.load_eoi_exitmap = vmx_load_eoi_exitmap,
 	.apicv_pre_state_restore = vmx_apicv_pre_state_restore,
+	.vcpu_get_apicv_inhibit_reasons = vmx_vcpu_get_apicv_inhibit_reasons,
 	.required_apicv_inhibits = VMX_REQUIRED_APICV_INHIBITS,
 	.hwapic_irr_update = vmx_hwapic_irr_update,
 	.hwapic_isr_update = vmx_hwapic_isr_update,
