@@ -26,6 +26,7 @@
 #include <linux/sched.h>
 #include <linux/sched/smt.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/tboot.h>
 #include <linux/trace_events.h>
 #include <linux/entry-kvm.h>
@@ -8031,6 +8032,7 @@ static int vmx_vm_init(struct kvm *kvm)
 		kvm_vmx->mktme_table = (mktme_entry_t *) kzalloc(sizeof(mktme_entry_t) * (1 << KEYID_BITS),
 													GFP_KERNEL);
 		xa_init(&kvm_vmx->keyid_of_pages);
+		spin_lock_init(&kvm_vmx->keyid_pages_lock);
 		atomic_set(&kvm_vmx->num_keyed_pages, 0);
 	}
 
@@ -8269,6 +8271,21 @@ static void vmx_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
 	if (cpu_has_secondary_exec_ctrls())
 		vmcs_set_secondary_exec_control(vmx,
 						vmx_secondary_exec_control(vmx));
+
+	/*
+	 * In the OpenTDX no-SGX profile, virtual ENCLS exiting is inert:
+	 * ENCLS raises #UD before it can become an ENCLS VM exit.  Keep the
+	 * virtual control available to L1, but never pass an unsupported bit
+	 * to the hardware VMCS02.  If L1 exposes SGX, require real hardware.
+	 */
+	if (nested && open_tdx && !cpu_has_vmx_encls_vmexit()) {
+		if (!guest_cpuid_has(vcpu, X86_FEATURE_SGX))
+			vmx->nested.msrs.secondary_ctls_high |=
+				SECONDARY_EXEC_ENCLS_EXITING;
+		else
+			vmx->nested.msrs.secondary_ctls_high &=
+				~SECONDARY_EXEC_ENCLS_EXITING;
+	}
 
 	if (guest_can_use(vcpu, X86_FEATURE_VMX))
 		vmx->msr_ia32_feature_control_valid_bits |=
@@ -8720,11 +8737,18 @@ static void vmx_hardware_unsetup(void)
 	free_kvm_area();
 }
 
+static unsigned long vmx_vcpu_get_apicv_inhibit_reasons(struct kvm_vcpu *vcpu)
+{
+	/* SEAM's VMCS runs without APICv; keep KVM's expected state in sync. */
+	return to_vmx(vcpu)->seam_mode ? BIT(APICV_INHIBIT_REASON_NESTED) : 0;
+}
+
 #define VMX_REQUIRED_APICV_INHIBITS			\
 (							\
 	BIT(APICV_INHIBIT_REASON_DISABLE)|		\
 	BIT(APICV_INHIBIT_REASON_ABSENT) |		\
 	BIT(APICV_INHIBIT_REASON_HYPERV) |		\
+	BIT(APICV_INHIBIT_REASON_NESTED) |		\
 	BIT(APICV_INHIBIT_REASON_BLOCKIRQ) |		\
 	BIT(APICV_INHIBIT_REASON_PHYSICAL_ID_ALIASED) |	\
 	BIT(APICV_INHIBIT_REASON_APIC_ID_MODIFIED) |	\
@@ -8847,34 +8871,46 @@ static void vmx_update_keyid_of_pages(struct kvm_vcpu *vcpu, gpa_t gpa,
 	sptep_of_page_t *sptep_of_page;
 	bool spte_updated = false;
 
-	// TODO: Need lock here (kernel really panic)
+	/* Serialize xarray and per-page list updates across vCPUs and clear. */
+	spin_lock(&kvm_vmx->keyid_pages_lock);
 	keyid_of_page = xa_load(&kvm_vmx->keyid_of_pages, gfn);
 	if (keyid_of_page) {
 		old_keyid = keyid_of_page->keyid;
 		if (!try_cmpxchg(&keyid_of_page->keyid, &old_keyid, keyid)) {
-			printk(KERN_WARNING "[opentdx] race occurred while updating keyid of 0x%llx\n", gfn);
-
-			BUG();
+			spin_unlock(&kvm_vmx->keyid_pages_lock);
+			pr_warn("[opentdx] race occurred while updating keyid of 0x%llx\n",
+				gfn);
+			KVM_BUG_ON(1, vcpu->kvm);
+			return;
 		}
 	} else {
-		keyid_of_page = kzalloc(sizeof(keyid_of_page_t), GFP_KERNEL); // TODO: check NULL
+		keyid_of_page = kzalloc(sizeof(keyid_of_page_t), GFP_ATOMIC);
 		if (!keyid_of_page) {
-			KVM_BUG_ON(-ENOMEM, vcpu->kvm);
-
-			BUG();
+			spin_unlock(&kvm_vmx->keyid_pages_lock);
+			KVM_BUG_ON(1, vcpu->kvm);
+			return;
 		}
 
 		keyid_of_page->keyid = keyid;
 		INIT_LIST_HEAD(&keyid_of_page->page_list);
 
-		/* Synchronization done by xa_cmpxchg */
-		old_entry = xa_cmpxchg(&kvm_vmx->keyid_of_pages, gfn, NULL, keyid_of_page,
-						GFP_KERNEL_ACCOUNT);
+		/* Keep the xarray and per-page list under keyid_pages_lock. */
+		old_entry = xa_cmpxchg(&kvm_vmx->keyid_of_pages, gfn, NULL,
+				       keyid_of_page, GFP_ATOMIC);
+		if (xa_is_err(old_entry)) {
+			kfree(keyid_of_page);
+			spin_unlock(&kvm_vmx->keyid_pages_lock);
+			KVM_BUG_ON(xa_err(old_entry), vcpu->kvm);
+			return;
+		}
 		if (old_entry) {
 			if (old_entry->keyid != keyid) {
-				printk(KERN_WARNING "[opentdx] race occurred while allocating keyid_of_page at 0x%llx\n", gfn);
-
-				BUG();
+				kfree(keyid_of_page);
+				spin_unlock(&kvm_vmx->keyid_pages_lock);
+				pr_warn("[opentdx] race occurred while allocating keyid_of_page at 0x%llx\n",
+					gfn);
+				KVM_BUG_ON(1, vcpu->kvm);
+				return;
 			} else {
 				/* This means another thread already allocated the same keyid_of_page 
 				 * Just free ours and return as the other will update sptep_of_page
@@ -8883,6 +8919,7 @@ static void vmx_update_keyid_of_pages(struct kvm_vcpu *vcpu, gpa_t gpa,
 				 * It is kvm's bug to assign different sptep for the same gfn
 				 */
 				kfree(keyid_of_page);
+				spin_unlock(&kvm_vmx->keyid_pages_lock);
 				return;
 			}
 		} else {
@@ -8890,7 +8927,6 @@ static void vmx_update_keyid_of_pages(struct kvm_vcpu *vcpu, gpa_t gpa,
 		}
 	}
 
-	// TODO: Do we need lock for this list?
 	list_for_each_entry(sptep_of_page, &keyid_of_page->page_list, node) {
 		if (sptep_of_page->keyid == keyid) {
 			sptep_of_page->sptep = sptep;
@@ -8898,11 +8934,11 @@ static void vmx_update_keyid_of_pages(struct kvm_vcpu *vcpu, gpa_t gpa,
 		}
 	}
 
-	sptep_of_page = kzalloc(sizeof(sptep_of_page_t), GFP_KERNEL);
+	sptep_of_page = kzalloc(sizeof(sptep_of_page_t), GFP_ATOMIC);
 	if (!sptep_of_page) {
-		KVM_BUG_ON(-ENOMEM, vcpu->kvm);
-
-		BUG();
+		spin_unlock(&kvm_vmx->keyid_pages_lock);
+		KVM_BUG_ON(1, vcpu->kvm);
+		return;
 	}
 
 	sptep_of_page->keyid = keyid;
@@ -8936,15 +8972,17 @@ found:
 			new_spte |= shadow_opentdx_reserved_mask; // Use ignored 59th bit to avoid pfn change check
 
 			if (!try_cmpxchg64(sptep_of_page->sptep, &old_spte, new_spte)) {
-				printk(KERN_WARNING "[opentdx] failed to exchange sptep");
-
-				BUG();
+				spin_unlock(&kvm_vmx->keyid_pages_lock);
+				pr_warn("[opentdx] failed to exchange sptep\n");
+				KVM_BUG_ON(1, vcpu->kvm);
+				return;
 			}
 
 			spte_updated = true;
 		}
 	}
 
+	spin_unlock(&kvm_vmx->keyid_pages_lock);
 	if (spte_updated)
 		vmx_flush_tlb_all(vcpu);
 
@@ -8958,12 +8996,14 @@ static void vmx_clear_keyid_of_pages(struct kvm *kvm)
 	sptep_of_page_t *sptep_of_page, *tmp;
 	unsigned long idx;
 
+	spin_lock(&kvm_vmx->keyid_pages_lock);
 	xa_for_each(&kvm_vmx->keyid_of_pages, idx, keyid_of_page) {
 		list_for_each_entry_safe(sptep_of_page, tmp, &keyid_of_page->page_list, node) {
 			list_del(&sptep_of_page->node);
 			kfree(sptep_of_page);
 		}
 	}
+	spin_unlock(&kvm_vmx->keyid_pages_lock);
 }
 
 static struct kvm_x86_ops vmx_x86_ops __initdata = {
@@ -9044,6 +9084,7 @@ static struct kvm_x86_ops vmx_x86_ops __initdata = {
 	.refresh_apicv_exec_ctrl = vmx_refresh_apicv_exec_ctrl,
 	.load_eoi_exitmap = vmx_load_eoi_exitmap,
 	.apicv_pre_state_restore = vmx_apicv_pre_state_restore,
+	.vcpu_get_apicv_inhibit_reasons = vmx_vcpu_get_apicv_inhibit_reasons,
 	.required_apicv_inhibits = VMX_REQUIRED_APICV_INHIBITS,
 	.hwapic_irr_update = vmx_hwapic_irr_update,
 	.hwapic_isr_update = vmx_hwapic_isr_update,

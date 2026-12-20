@@ -400,6 +400,8 @@ struct kvm_vmx {
 
 	mktme_entry_t *mktme_table;
 	struct xarray keyid_of_pages;
+	/* Protects keyid_of_pages and each page's sptep list. */
+	spinlock_t keyid_pages_lock;
 	atomic_t num_keyed_pages;
 };
 
